@@ -31,7 +31,7 @@ from sklearn.pipeline import make_pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.compose import TransformedTargetRegressor
 
-SEED = 42
+SEED = 30
 ORIGINAL_FPS = 30
 SAMPLE_FPS = 5
 STEP = ORIGINAL_FPS // SAMPLE_FPS  # 6 original frames per sampled position
@@ -48,48 +48,50 @@ REQUIRED = KEYS + ["frame", "x", "y"]
 
 def load_trajectories(csv_path: Path):
     df = pd.read_csv(csv_path, dtype={"set_id": str, "video_id": str, "ped_id": str, "segment_id": str})
+
+    # Validate data set. If dataset is polluted by missing data, then stop immediately.
     missing = set(REQUIRED) - set(df.columns)
     if missing:
         raise ValueError(f"Missing required CSV columns: {sorted(missing)}")
     if df[REQUIRED].isna().any().any():
         raise ValueError("Input has missing values in required columns.")
 
-    trajectories, records = [], []
-    skipped = {"not_181_frames": 0, "nonconsecutive": 0, "wrong_5hz_interval": 0}
-    for key, group in df.groupby(KEYS, sort=True, dropna=False):
-        group = group.sort_values("frame")
-        frames = group["frame"].to_numpy(dtype=np.int64)
-        if len(frames) != EXPECTED_RAW_LENGTH:
-            skipped["not_181_frames"] += 1
-            continue
-        if not np.all(np.diff(frames) == 1):
-            skipped["nonconsecutive"] += 1
-            continue
-        sampled_frames = frames[::STEP]
-        sampled_xy = group[["x", "y"]].to_numpy(dtype=float)[::STEP]
-        if not np.all(np.diff(sampled_frames) == STEP):
-            skipped["wrong_5hz_interval"] += 1
-            continue
-        if len(sampled_xy) < TARGET_END:
-            raise RuntimeError("Valid track unexpectedly too short for the target window")
-        trajectories.append(sampled_xy)
-        records.append({**dict(zip(KEYS, key)), "first_frame": int(frames[0]),
-                        "group_video": str(key[0]) + "/" + str(key[1])})
+    # Initialize lists to store trajectories and metadata
+    # We make sure that the same indice stores data for the same person
+    trajectories = []
+    records = []
 
-    if not trajectories:
-        raise ValueError("No valid continuous 181-frame tracks found.")
-    arr = np.stack(trajectories)
-    return arr, pd.DataFrame(records), skipped
+    # Group data by KEYS
+    # Key means the ["set_id", "video_id", "ped_id", "segment_id"] to that set of data
+    # Group meams the selected dataframe
+    # The purpose of this step is to extract coordinates and downsample to 5 Hz
+    for key, group in df.groupby(KEYS):
+        xy = group[["x", "y"]].to_numpy()
+        trajectories.append(xy[::STEP])
+
+        # Store trajectory metadata.
+        record = dict(zip(KEYS, key))
+        record["group_video"] = f"{key[0]}/{key[1]}"
+        records.append(record)
+
+    return np.stack(trajectories), pd.DataFrame(records)
 
 
 def split_video_disjoint(metadata):
     # Splits are by unique (set_id,video_id), not by overlapping individual rows.
     idx = np.arange(len(metadata))
     groups = metadata["group_video"].to_numpy()
-    outer = GroupShuffleSplit(n_splits=1, test_size=0.30, random_state=SEED)
-    train_idx, holdout_idx = next(outer.split(idx, groups=groups))
-    inner = GroupShuffleSplit(n_splits=1, test_size=0.50, random_state=SEED)
-    val_rel, test_rel = next(inner.split(holdout_idx, groups=groups[holdout_idx]))
+
+    # First split: 70% training and 30% holdout
+    first_split = GroupShuffleSplit(n_splits=1, test_size=0.30, random_state=SEED)
+    train_idx, holdout_idx = next(first_split.split(idx, groups=groups))
+
+    # Second split: divide holdout into validation and testing.
+    second_split = GroupShuffleSplit(n_splits=1, test_size=0.50, random_state=SEED)
+    val_rel, test_rel = next(second_split.split(holdout_idx, groups=groups[holdout_idx]))
+
+    # Pack the splited indiced into three different sets
+    # And we need to ensure their data is not overlapped
     partitions = {"train": train_idx, "validation": holdout_idx[val_rel],
                   "test": holdout_idx[test_rel]}
     group_sets = {k: set(groups[v]) for k, v in partitions.items()}
@@ -98,17 +100,41 @@ def split_video_disjoint(metadata):
     assert not (group_sets["validation"] & group_sets["test"])
     return partitions
 
+def make_features(trajectories, obs_steps, pred_steps, prediction_start):
+    # This function can be reused by all three experiments
+    # We just need to change the time stamps to test different windows
+    # Define observation and prediction windows
+    obs_start = prediction_start - obs_steps
+    pred_end = prediction_start + pred_steps
 
-def make_features(trajectories):
-    observed = trajectories[:, OBS_START:OBS_END, :]
-    target = trajectories[:, TARGET_START:TARGET_END, :]
-    origin = observed[:, -1, :]  # last available observation only
-    X = (observed - origin[:, None, :]).reshape(len(observed), -1)
-    y = (target - origin[:, None, :]).reshape(len(target), -1)
+    # Check that both windows are within the trajectory
+    # If not stop immdieatley
+    if obs_steps <= 0 or pred_steps <= 0:
+        raise ValueError("Observation and prediction steps must be positive.")
+
+    if obs_start < 0 or pred_end > trajectories.shape[1]:
+        raise ValueError("Invalid observation or prediction window.")
+
+    # Extract observation and prediction coordinates.
+    observed = trajectories[:, obs_start:prediction_start, :]
+    target = trajectories[:, prediction_start:pred_end, :]
+
+    # Use the last observed position as the origin.
+    origin = observed[:, -1, :]
+
+    # Convert absolute coordinates to relative coordinates.
+    relative_observed = observed - origin[:, None, :]
+    relative_target = target - origin[:, None, :]
+
+    # Flatten coordinates into model inputs and targets.
+    X = relative_observed.reshape(len(observed), -1)
+    y = relative_target.reshape(len(target), -1)
+
     return X, y, origin, observed, target
 
 
 def constant_position(observed):
+    # What if pedestrian will not move and just stay at where they were
     return np.repeat(observed[:, -1:, :], PRED_STEPS, axis=1)
 
 
@@ -120,8 +146,12 @@ def constant_velocity(observed):
 
 
 def regression_metrics(true_positions, pred_positions):
+    # This is how we evaluate our model
+    # We chose three values, ADE, FDE, RMSE, to score our model
+    # It can be resued in future experiment
     if true_positions.shape != pred_positions.shape:
         raise ValueError("Predicted and actual arrays have different shapes")
+
     error = pred_positions - true_positions
     distances = np.linalg.norm(error, axis=2)
     # ADE: mean Euclidean displacement (over tracks and prediction times).
@@ -134,14 +164,14 @@ def regression_metrics(true_positions, pred_positions):
 
 
 def get_candidates():
-    # Tuning is deliberately small for a two-person course project. All
-    # choices use ONLY validation ADE; the test set is never used for tuning.
+    # All choices use ONLY validation ADE; the test set is never used for tuning.
+    # We are not doning tuning right now; If there is any abnormal pattern, tuning will be introduce.
     return {
         "Linear Regression": [("OLS", make_pipeline(StandardScaler(), LinearRegression()))],
         "Random Forest": [
             (str(p), RandomForestRegressor(random_state=SEED, n_jobs=-1, **p))
-            for p in ParameterGrid({"n_estimators": [150], "max_depth": [10, None],
-                                    "min_samples_leaf": [1, 3]})
+            for p in ParameterGrid({"n_estimators": [150], "max_depth": [10, 100, None],
+                                    "min_samples_leaf": [1, 2, 3]})
         ],
         "MLP": [
             (str(p), TransformedTargetRegressor(
@@ -152,13 +182,13 @@ def get_candidates():
                     max_iter=500, random_state=SEED)),
                 transformer=StandardScaler()))
             for p in ParameterGrid({"hidden_layer_sizes": [(32,), (64, 32)],
-                                    "alpha": [0.001, 0.1]})
+                                    "alpha": [0.001, 0.01, 0.1]})
         ],
     }
 
 
 def plot_example(observed, target, pred_dict, path):
-    # A fixed test example; not necessarily the best or most representative.
+    # This function is used to plot out our estimate trajectory
     fig, ax = plt.subplots(figsize=(7.5, 6))
     ax.plot(observed[:, 0], observed[:, 1], "o-", label="Observed (3 s)", linewidth=2)
     ax.plot(target[:, 0], target[:, 1], "ko-", label="Actual next 1 s", linewidth=2)
@@ -166,8 +196,8 @@ def plot_example(observed, target, pred_dict, path):
         ax.plot(positions[:, 0], positions[:, 1], "o--", markersize=3, label=name)
     ax.set_xlabel("x (pixels)")
     ax.set_ylabel("y (pixels)")
-    ax.set_title("Test pedestrian: observed, actual and predicted trajectory")
-    ax.invert_yaxis()  # image-coordinate y increases downward
+    ax.set_title("Observed and Estimated Trajectories between Different Models")
+    ax.invert_yaxis()
     ax.axis("equal")
     ax.legend(fontsize=8)
     fig.tight_layout()
@@ -176,133 +206,174 @@ def plot_example(observed, target, pred_dict, path):
 
 
 def plot_comparison(results, path):
-    fig, ax = plt.subplots(figsize=(8, 4.5))
-    ax.bar(results["Model"], results["ADE_px"])
-    ax.set_ylabel("Test ADE (pixels; lower is better)")
-    ax.set_title("Experiment 1: model comparison")
-    ax.tick_params(axis="x", rotation=20)
+    # Compare model performance across three evaluation metrics.
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+
+    metrics = ["ADE_px", "FDE_px", "RMSE_px"]
+
+    for ax, metric in zip(axes, metrics):
+        bars = ax.bar(results["Model"], results[metric])
+        ax.bar_label(bars, fmt="%.2f", padding=3)
+        ax.set_ylabel("Error (pixels)")
+        ax.set_title(metric.replace("_px", ""))
+        ax.tick_params(axis="x", rotation=30)
+        ax.margins(y=0.15)
+
+    fig.suptitle("Experiment 1: Model Performance Comparison")
     fig.tight_layout()
-    fig.savefig(path, dpi=180)
+    fig.savefig(path, dpi=300)
     plt.close(fig)
 
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--csv", type=Path,
-                        default=Path(__file__).resolve().parent / "cleaned_pedestrian(1).csv")
-    parser.add_argument("--out", type=Path,
-                        default=Path(__file__).resolve().parent / "experiment1_results")
-    args = parser.parse_args()
-    args.out.mkdir(parents=True, exist_ok=True)
+    # Step 1: Load and prepare data.
+    # Get path for input data and set path for output data
+    code_dir = Path(__file__).resolve().parent
+    csv_path = code_dir.parent / "Data" / "cleaned_pedestrian.csv"
 
-    trajectories, meta, skipped = load_trajectories(args.csv)
-    splits = split_video_disjoint(meta)
-    X, y_relative, origins, observed, target = make_features(trajectories)
-    print(f"Loaded {len(trajectories)} valid 181-frame trajectories from {meta['group_video'].nunique()} videos")
-    print("Skipped:", skipped)
-    print("X shape:", X.shape, "y shape:", y_relative.shape)
-    print("Window: observed t=2.0..4.8 s; predicted t=5.0..5.8 s (5-Hz sample grid)")
-    for k, ids in splits.items():
-        print(f"{k}: {len(ids)} tracks, {meta.iloc[ids]['group_video'].nunique()} videos")
+    out_dir = code_dir / "experiment1_results"
+    out_dir.mkdir(exist_ok=True)
 
-    meta = meta.copy()
-    meta["split"] = ""
-    for name, ids in splits.items():
-        meta.loc[ids, "split"] = name
-    meta.to_csv(args.out / "split_manifest.csv", index=False)
+    # Read in pre cleaned data, split the into three containers
+    trajectories, metadata = load_trajectories(csv_path)
+    splits = split_video_disjoint(metadata)
 
-    train, val, test = (splits[k] for k in ["train", "validation", "test"])
-    results, predictions, choices = [], [], {}
+    X, y, origins, observed, target = make_features(
+        trajectories, OBS_STEPS, PRED_STEPS, TARGET_START
+    )
+
+    train_indices = splits["train"]
+    val_indices = splits["validation"]
+    test_indices = splits["test"]
+
+    # Print out the info
+    # Print dataset information and save dataset splits.
+    print("Loaded trajectories:", len(trajectories))
+    print("X shape:", X.shape, "y shape:", y.shape)
+
+    for name, indices in splits.items():
+        metadata.loc[indices, "split"] = name
+
+        print(f"{name}: {len(indices)} trajectories, "
+              f"{metadata.iloc[indices]['group_video'].nunique()} videos")
+
+    metadata.to_csv(out_dir / "split_manifest.csv", index=False)
+
+    # Step 2: Evaluate baseline models
+    # We use two baseline models to compare with our ML models
+    baselines = {
+        "Constant Position": constant_position,
+        "Constant Velocity": constant_velocity
+    }
+    # Create dictionaries to save model information
+    validation_scores = {}
+    configurations = {}
+
+    # Go through each baseline model
+    for name, prediction_fn in baselines.items():
+        val_pred = prediction_fn(observed[val_indices])
+        val_metrics = regression_metrics(target[val_indices], val_pred)
+        validation_scores[name] = val_metrics["ADE_px"]
+        configurations[name] = "No training required"
+        print(name, "validation:", val_metrics)
+
+    # Step 3: Train machine learning models
+    # Save the best trained model for each model type
+    trained_models = {}
+
+    # Go through each type of ML model
+    for name, candidates in get_candidates().items():
+        # Set the initial best ADE to infinity
+        best_ade = float("inf")
+
+        # Train each model with different parameters
+        for label, candidate in candidates:
+            candidate.fit(X[train_indices], y[train_indices])
+            # Predict relative position
+            val_relative_pred = candidate.predict(X[val_indices]).reshape(-1, PRED_STEPS, 2)
+
+            # Convert relative positions back to absolute positions
+            val_pred = val_relative_pred + origins[val_indices, None, :]
+
+            # Calculate prediction error
+            val_metrics = regression_metrics(target[val_indices], val_pred)
+            val_ade = val_metrics["ADE_px"]
+
+            print(f"{name}: {label}; validation ADE = {val_ade:.3f}")
+
+            # Save the model if it performs better than the previous one
+            if val_ade < best_ade:
+                best_ade = val_ade
+                trained_models[name] = candidate
+                configurations[name] = label
+
+        # Save the best ADE of each model type
+        validation_scores[name] = best_ade
+
+    # Step 4: Select the best model
+    # Find the model with the lowest validation ADE
+    best_model = min(validation_scores, key=validation_scores.get)
+
+    print("\nBest model:", best_model)
+    print("Validation ADE:", validation_scores[best_model])
+    print("Configuration:", configurations[best_model])
+
+    # Step 5: Evaluate all five models using the test set
+    # Create containers to save the testing results
+    results = []
+    predictions = []
     example_pred = {}
 
-    # Both physics-based baselines use exactly the same validation/test tracks.
-    for name, prediction_fn in [
-        ("Constant Position", constant_position),
-        ("Constant Velocity", constant_velocity),
-    ]:
-        val_pred = prediction_fn(observed[val])
-        test_pred = prediction_fn(observed[test])
-        val_metrics = regression_metrics(target[val], val_pred)
-        test_metrics = regression_metrics(target[test], test_pred)
-        results.append({"Model": name, "Validation_ADE_px": val_metrics["ADE_px"],
-                        **test_metrics, "Configuration": "No training required",
-                        "Test_Tracks": len(test),
-                        "Test_Videos": meta.iloc[test]["group_video"].nunique()})
+    for name in validation_scores:
+        if name in baselines:
+            test_pred = baselines[name](observed[test_indices])
+        else:
+            test_rel_pred = trained_models[name].predict(X[test_indices]).reshape(-1, PRED_STEPS, 2)
+
+            test_pred = test_rel_pred + origins[test_indices, None, :]
+        # Calculate test errors
+        test_metrics = regression_metrics(target[test_indices], test_pred)
+
+        # Save model performance
+        results.append({
+            "Model": name,
+            "Validation_ADE_px": validation_scores[name],
+            **test_metrics,
+            "Configuration": configurations[name],
+            "Test_Tracks": len(test_indices),
+            "Test_Videos": metadata.iloc[test_indices]["group_video"].nunique()
+        })
+
+        # Save all predictions and one example for plotting
         predictions.append((name, test_pred))
         example_pred[name] = test_pred[0]
-        print(name, "test:", test_metrics)
+        print(name, "\ntest:", test_metrics)
 
-    for name, candidates in get_candidates().items():
-        best = None
-        for label, candidate in candidates:
-            with warnings.catch_warnings():
-                warnings.filterwarnings("ignore", category=UserWarning,
-                                        message=".*X does not have valid feature names.*")
-                candidate.fit(X[train], y_relative[train])
-            val_relative_pred = candidate.predict(X[val]).reshape(-1, PRED_STEPS, 2)
-            val_pred = val_relative_pred + origins[val, None, :]
-            val_ade = regression_metrics(target[val], val_pred)["ADE_px"]
-            print(f"  {name}: {label}; validation ADE={val_ade:.3f}")
-            if best is None or val_ade < best[0]:
-                best = (val_ade, label, candidate)
-        best_val, best_label, best_estimator = best
-        # Keep fitted estimator trained on train only. No test tuning.
-        test_rel_pred = best_estimator.predict(X[test]).reshape(-1, PRED_STEPS, 2)
-        test_pred = test_rel_pred + origins[test, None, :]
-        test_metrics = regression_metrics(target[test], test_pred)
-        results.append({"Model": name, "Validation_ADE_px": best_val,
-                        **test_metrics, "Configuration": best_label,
-                        "Test_Tracks": len(test),
-                        "Test_Videos": meta.iloc[test]["group_video"].nunique()})
-        predictions.append((name, test_pred))
-        example_pred[name] = test_pred[0]
-        choices[name] = best_label
-        print(name, "test:", test_metrics)
-
+    # Convert the results to df
     results_df = pd.DataFrame(results).sort_values("ADE_px").reset_index(drop=True)
-    results_df.to_csv(args.out / "experiment1_metrics.csv", index=False)
-    print("\nTable I — Overall prediction performance (test):")
-    print(results_df[["Model", "ADE_px", "FDE_px", "RMSE_px"]].to_string(index=False,
-          float_format=lambda number: f"{number:.3f}"))
-    print("\nLowest test ADE:", results_df.iloc[0]["Model"],
-          "(descriptive result; validation should guide formal selection for E2)")
+    results_df.to_csv(out_dir / "experiment1_metrics.csv", index=False)
+    print(results_df[
+              ["Model", "Validation_ADE_px", "ADE_px", "FDE_px", "RMSE_px"]
+          ].round(3).to_string(index=False))
 
-    for name, pred in predictions:
-        safe_name = name.lower().replace(" ", "_")
-        rows = []
-        for k, idx in enumerate(test):
-            for h in range(PRED_STEPS):
-                rows.append({**meta.iloc[idx][KEYS].to_dict(),
-                             "future_step": h + 1,
-                             "actual_x": target[idx, h, 0], "actual_y": target[idx, h, 1],
-                             "pred_x": pred[k, h, 0], "pred_y": pred[k, h, 1]})
-        pd.DataFrame(rows).to_csv(args.out / f"predictions_{safe_name}.csv", index=False)
+    # Plot the actual and predicted trajectories
+    plot_example(observed[test_indices[0]],target[test_indices[0]],example_pred,out_dir / "trajectory_example.png")
 
-    plot_example(observed[test[0]], target[test[0]], example_pred,
-                 args.out / "trajectory_example.png")
-    plot_comparison(results_df, args.out / "ade_comparison.png")
-
+    # Plot the comparison of ADE, FDE and RMSE
+    plot_comparison(results_df,out_dir / "metric_comparison.png")
+    # Save the experiment settings for future experiments
     summary = {
-        "input_csv": str(args.csv.resolve()), "raw_frames_per_track": EXPECTED_RAW_LENGTH,
-        "source_fps": ORIGINAL_FPS, "sample_fps": SAMPLE_FPS,
-        "history_steps": OBS_STEPS, "forecast_steps": PRED_STEPS,
-        "history_times_s": [2.0, 4.8], "forecast_times_s": [5.0, 5.8],
-        "note": "15 input samples and 5 future samples at 5 Hz; image-plane pixels",
-        "split_seed": SEED, "data_skipped": skipped,
-        "n_trajectories": len(trajectories),
-        "counts": {k: {"tracks": int(len(v)),
-                        "videos": int(meta.iloc[v]["group_video"].nunique())}
-                   for k, v in splits.items()},
-        "selection_metric": "Validation ADE for model settings, test ADE descriptive comparison",
-        "rmse_definition": "sqrt(mean over tracks and steps of ((dx)^2 + (dy)^2))",
-        "chosen_configurations": choices,
-        "versions": {"python": platform.python_version(), "numpy": np.__version__,
-                     "pandas": pd.__version__, "scikit_learn": sklearn.__version__},
+        "seed": SEED,
+        "sample_fps": SAMPLE_FPS,
+        "observation_steps": OBS_STEPS,
+        "prediction_steps": PRED_STEPS,
+        "prediction_start": TARGET_START,
+        "best_model": best_model,
+        "best_configuration": configurations[best_model],
+        "validation_ade": validation_scores[best_model]
     }
-    (args.out / "experiment_config.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print("\nSaved results in:", args.out.resolve())
-
+    print(summary)
 
 if __name__ == "__main__":
     main()
