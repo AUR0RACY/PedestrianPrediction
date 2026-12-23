@@ -1,0 +1,4 @@
+Tolerance,ADE_limit_px,Reliable_horizon_s,Selection_dataset
+Strict,10.0,0.4,validation
+Moderate,15.0,0.8,validation
+Relaxed,20.0,1.0,validation

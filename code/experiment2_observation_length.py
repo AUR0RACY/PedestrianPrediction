@@ -21,7 +21,7 @@ from experiment1_model_comparison import (
 )
 
 # Same Random Forest settings as Experiment 1
-RF_PARAMS = dict(n_estimators=150, max_depth=None, min_samples_leaf=3,
+RF_PARAMS = dict(n_estimators=150, max_depth=None, min_samples_leaf=1,
                  random_state=SEED, n_jobs=-1)
 SAMPLE_FPS = 5
 PRED_START = 25                  # Last observed sample has index 24 (t=4.8 sec).

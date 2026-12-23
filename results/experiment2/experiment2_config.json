@@ -1,0 +1,29 @@
+{
+  "experiment": 2,
+  "model": "Random Forest",
+  "rf_params": {
+    "n_estimators": 150,
+    "max_depth": null,
+    "min_samples_leaf": 1,
+    "random_state": 30,
+    "n_jobs": -1
+  },
+  "model_selection": "lowest Experiment 1 validation ADE",
+  "video_split": "Same GroupShuffleSplit(seed=42) as Experiment 1",
+  "pred_start_sample_index": 25,
+  "observation_s": [
+    0.6,
+    1.0,
+    2.0,
+    3.0
+  ],
+  "prediction_s": 1.0,
+  "tolerance_definition": "Validation ADE <= 1.10 * validation ADE at 3 seconds",
+  "reference_validation_ade_px": 17.00593737307254,
+  "max_acceptable_validation_ade_px": 18.706531110379796,
+  "selected_observation_steps": 5,
+  "selected_observation_s": 1.0,
+  "selection_basis": "Validation only; test results are not used to select history.",
+  "csv": "C:\\Users\\AOAO\\PycharmProjects\\PedestrianPrediction\\Data\\cleaned_pedestrian.csv",
+  "n_trajectories": 1307
+}

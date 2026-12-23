@@ -1,0 +1,29 @@
+{
+  "experiment": 3,
+  "model": "Random Forest",
+  "rf_params": {
+    "n_estimators": 150,
+    "max_depth": null,
+    "min_samples_leaf": 1,
+    "random_state": 30,
+    "n_jobs": -1
+  },
+  "observation_s": 1.0,
+  "prediction_s": [
+    0.2,
+    0.4,
+    0.6,
+    0.8,
+    1.0
+  ],
+  "ade_tolerances_px": {
+    "Strict": 10.0,
+    "Moderate": 15.0,
+    "Relaxed": 20.0
+  },
+  "selection": "Longest horizon meeting the ADE threshold on validation data",
+  "note": "ADE thresholds were chosen for this study and are not safety standards.",
+  "source_e2_config": "C:\\Users\\AOAO\\PycharmProjects\\PedestrianPrediction\\results\\experiment2\\experiment2_config.json",
+  "source_csv": "C:\\Users\\AOAO\\PycharmProjects\\PedestrianPrediction\\Data\\cleaned_pedestrian.csv",
+  "n_trajectories": 1307
+}
