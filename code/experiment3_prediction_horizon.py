@@ -43,10 +43,10 @@ def main():
     out = args.out if args.out else output_dir("experiment3")
     out.mkdir(parents=True, exist_ok=True)
 
-    tracks, meta, skipped = load_trajectories(csv_path)
+    tracks, meta= load_trajectories(csv_path)
     split = split_video_disjoint(meta)
     print(f"Experiment 3: {obs_steps / SAMPLE_FPS:g}s history; "
-          f"{len(tracks)} tracks; skipped={skipped}")
+          f"{len(tracks)} tracks")
     records = []
     for steps in PRED_STEPS:
         scores = train_evaluate(tracks, split, obs_steps, steps)
@@ -114,3 +114,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+

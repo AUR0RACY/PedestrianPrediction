@@ -33,8 +33,8 @@ RELATIVE_TOLERANCE = 0.10   # Pre-declared: at most 10% worse than 3-sec ADE.
 def project_file(filename: str) -> Path:
     """Support either project/data/ + project/code/ OR a flat code folder."""
     here = Path(__file__).resolve().parent
-    candidates = [here.parent / "data" / filename, here / filename,
-                  here.parent / filename]
+    candidates = [here.parent / "data" / filename, here.parent / "Data" / filename,
+                  here / filename, here.parent / filename]
     for candidate in candidates:
         if candidate.exists():
             return candidate
@@ -79,12 +79,11 @@ def main():
     out = args.out if args.out else output_dir("experiment2")
     out.mkdir(parents=True, exist_ok=True)
 
-    tracks, meta, skipped = load_trajectories(csv_path)
+    tracks, meta = load_trajectories(csv_path)
     split = split_video_disjoint(meta)
     assert tracks.shape[1] >= PRED_START + PRED_STEPS
     print(f"Valid trajectories: {len(tracks)}, videos: {meta['group_video'].nunique()}")
     print("Splits:", {name: len(rows) for name, rows in split.items()})
-    print("Skipped:", skipped)
 
     records = []
     for steps in OBS_STEPS_LIST:
