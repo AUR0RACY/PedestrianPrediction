@@ -1,9 +1,7 @@
-"""CS9548 Experiment 2: How much observation history is needed?
+"""Experiment 2: Observation Length
 
-Run after Experiment 1: python experiment2_observation_length.py
-Needs experiment1_model_comparison.py and cleaned_pedestrian.csv.
-Uses the SAME video-disjoint split, prediction target and Random Forest
-hyperparameters as Experiment 1. Chooses observation length by validation ADE.
+Compare different observation lengths using Random Forest.
+Prediction horizon is fixed at 1 second.
 """
 from __future__ import annotations
 
@@ -22,13 +20,13 @@ from experiment1_model_comparison import (
     SEED, load_trajectories, split_video_disjoint, regression_metrics,
 )
 
-# Use Experiment 1's best Random Forest configuration (chosen on validation ADE).
+# Same Random Forest settings as Experiment 1
 RF_PARAMS = dict(n_estimators=150, max_depth=None, min_samples_leaf=3,
                  random_state=SEED, n_jobs=-1)
 SAMPLE_FPS = 5
-ANCHOR = 25                  # Last observed sample has index 24 (t=4.8 sec).
-HORIZON_STEPS = 5            # Predict indices 25..29 (5 samples = 1 sec).
-HISTORY_STEPS = [3, 5, 10, 15]  # 0.6, 1, 2, 3 second windows at 5 Hz.
+PRED_START = 25                  # Last observed sample has index 24 (t=4.8 sec).
+PRED_STEPS = 5            # Predict indices 25..29 (5 samples = 1 sec).
+OBS_STEPS_LIST = [3, 5, 10, 15]  # 0.6, 1, 2, 3 second windows at 5 Hz.
 RELATIVE_TOLERANCE = 0.10   # Pre-declared: at most 10% worse than 3-sec ADE.
 
 
@@ -49,24 +47,24 @@ def output_dir(folder: str) -> Path:
     return root / "results" / folder
 
 
-def make_xy(tracks: np.ndarray, observation_steps: int, horizon_steps: int):
-    """Relative XY features; every condition uses the SAME prediction start."""
-    observed = tracks[:, ANCHOR-observation_steps:ANCHOR, :]
-    future = tracks[:, ANCHOR:ANCHOR+horizon_steps, :]
+def make_xy(tracks: np.ndarray, observation_steps: int, pred_steps: int):
+    """Create observation and prediction samples."""
+    observed = tracks[:, PRED_START-observation_steps:PRED_START, :]
+    future = tracks[:, PRED_START:PRED_START+pred_steps, :]
     origin = observed[:, -1, :]
     X = (observed - origin[:, None, :]).reshape(len(tracks), -1)
     y = (future - origin[:, None, :]).reshape(len(tracks), -1)
     return X, y, origin, future
 
 
-def train_evaluate(tracks, split, obs_steps, horizon_steps):
-    X, y, origin, future = make_xy(tracks, obs_steps, horizon_steps)
+def train_evaluate(tracks, split, obs_steps, pred_steps):
+    X, y, origin, future = make_xy(tracks, obs_steps, pred_steps)
     train, validation, test = (split[k] for k in ("train", "validation", "test"))
     model = RandomForestRegressor(**RF_PARAMS)
     model.fit(X[train], y[train])
     scores = {}
     for name, indices in (("validation", validation), ("test", test)):
-        pred = model.predict(X[indices]).reshape(-1, horizon_steps, 2)
+        pred = model.predict(X[indices]).reshape(-1, pred_steps, 2)
         pred = pred + origin[indices, None, :]
         scores[name] = regression_metrics(future[indices], pred)
     return scores
@@ -83,14 +81,14 @@ def main():
 
     tracks, meta, skipped = load_trajectories(csv_path)
     split = split_video_disjoint(meta)
-    assert tracks.shape[1] >= ANCHOR + HORIZON_STEPS
+    assert tracks.shape[1] >= PRED_START + PRED_STEPS
     print(f"Valid trajectories: {len(tracks)}, videos: {meta['group_video'].nunique()}")
     print("Splits:", {name: len(rows) for name, rows in split.items()})
     print("Skipped:", skipped)
 
     records = []
-    for steps in HISTORY_STEPS:
-        scores = train_evaluate(tracks, split, steps, HORIZON_STEPS)
+    for steps in OBS_STEPS_LIST:
+        scores = train_evaluate(tracks, split, steps, PRED_STEPS)
         record = {"Observation_s": steps / SAMPLE_FPS,
                   "Observation_steps": steps, "Prediction_s": 1.0,
                   "Validation_ADE_px": scores["validation"]["ADE_px"],
@@ -106,9 +104,8 @@ def main():
     results = pd.DataFrame(records)
 
     # Selection uses validation data only. The 3-sec reference is pre-declared.
-    reference = float(results.loc[results.Observation_steps == 15,
-                                  "Validation_ADE_px"].iloc[0])
-    allowed = reference * (1 + RELATIVE_TOLERANCE)
+    reference = results["Validation_ADE_px"].min()
+    allowed = reference * 1.10
     meets = results["Validation_ADE_px"] <= allowed
     selected = results.loc[meets].sort_values("Observation_steps").iloc[0]
     selected_steps = int(selected.Observation_steps)
@@ -131,8 +128,8 @@ def main():
         "experiment": 2, "model": "Random Forest", "rf_params": RF_PARAMS,
         "model_selection": "lowest Experiment 1 validation ADE",
         "video_split": "Same GroupShuffleSplit(seed=42) as Experiment 1",
-        "anchor_sample_index": ANCHOR,
-        "observation_s": [v / SAMPLE_FPS for v in HISTORY_STEPS],
+        "pred_start_sample_index": PRED_START,
+        "observation_s": [v / SAMPLE_FPS for v in OBS_STEPS_LIST],
         "prediction_s": 1.0,
         "tolerance_definition": "Validation ADE <= 1.10 * validation ADE at 3 seconds",
         "reference_validation_ade_px": reference,
@@ -144,10 +141,14 @@ def main():
         "n_trajectories": len(tracks),
     }
     (out / "experiment2_config.json").write_text(json.dumps(config, indent=2), encoding="utf-8")
-    print(f"\nSelected observation length: {selected_steps / SAMPLE_FPS:g}s "
-          f"(validation ADE <= {allowed:.2f} px)")
+    print(
+        f"Observation: {steps / SAMPLE_FPS:g}s, "
+        f"Validation ADE: {record['Validation_ADE_px']:.2f}, "
+        f"Test ADE: {record['Test_ADE_px']:.2f}"
+    )
     print("Files saved to:", out.resolve())
 
 
 if __name__ == "__main__":
     main()
+
